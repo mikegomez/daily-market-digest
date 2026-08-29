@@ -31,7 +31,7 @@ SCHEDULE IT (see SETUP.md for full instructions):
 
 import os
 import sys
-from datetime import datetime
+from datetime import datetime, timedelta
 
 import requests
 
@@ -68,8 +68,34 @@ ANTHROPIC_API_KEY = os.environ.get("ANTHROPIC_API_KEY", "")
 # DATA FETCHING
 # ---------------------------------------------------------------------------
 
+def _closest_price(prices, target_ts_ms):
+    """Given CoinGecko [[timestamp_ms, price], ...] pairs, return the price
+    closest to a target timestamp (ms)."""
+    if not prices:
+        return None
+    return min(prices, key=lambda p: abs(p[0] - target_ts_ms))[1]
+
+
+def get_crypto_historical(coingecko_id):
+    """Fetch price ~7 days ago and ~30 days ago for a CoinGecko coin id.
+    Returns (week_ago_price, month_ago_price) — either may be None on failure."""
+    url = f"https://api.coingecko.com/api/v3/coins/{coingecko_id}/market_chart"
+    params = {"vs_currency": "usd", "days": 31}
+    try:
+        resp = requests.get(url, params=params, timeout=15)
+        resp.raise_for_status()
+        prices = resp.json().get("prices", [])
+    except Exception:
+        return None, None
+
+    now_ms = datetime.now().timestamp() * 1000
+    week_ago_price = _closest_price(prices, now_ms - 7 * 86400 * 1000)
+    month_ago_price = _closest_price(prices, now_ms - 30 * 86400 * 1000)
+    return week_ago_price, month_ago_price
+
+
 def get_crypto_prices():
-    """Fetch price + 24h % change for configured cryptos from CoinGecko."""
+    """Fetch price + 24h/7d/30d % change for configured cryptos from CoinGecko."""
     ids = ",".join(CRYPTO_IDS.values())
     url = "https://api.coingecko.com/api/v3/coins/markets"
     params = {
@@ -88,15 +114,38 @@ def get_crypto_prices():
         if not coin:
             results[ticker] = {"error": "not found"}
             continue
+        price = coin.get("current_price")
+        week_ago_price, month_ago_price = get_crypto_historical(coingecko_id)
+        week_change_pct = (
+            (price - week_ago_price) / week_ago_price * 100
+            if price is not None and week_ago_price else None
+        )
+        month_change_pct = (
+            (price - month_ago_price) / month_ago_price * 100
+            if price is not None and month_ago_price else None
+        )
         results[ticker] = {
-            "price": coin.get("current_price"),
+            "price": price,
             "change_pct": coin.get("price_change_percentage_24h"),
+            "week_ago_price": round(week_ago_price, 2) if week_ago_price else None,
+            "week_change_pct": round(week_change_pct, 2) if week_change_pct is not None else None,
+            "month_ago_price": round(month_ago_price, 2) if month_ago_price else None,
+            "month_change_pct": round(month_change_pct, 2) if month_change_pct is not None else None,
         }
     return results
 
 
+def _closest_close(hist, target_date):
+    """Return the Close price whose trading day is nearest target_date
+    (a naive datetime), from a yfinance history DataFrame."""
+    dates = hist.index.tz_localize(None) if hist.index.tz is not None else hist.index
+    diffs = abs(dates - target_date)
+    pos = diffs.argmin()
+    return hist["Close"].iloc[pos]
+
+
 def get_stock_prices():
-    """Fetch price + day change for configured stocks via yfinance."""
+    """Fetch price + day/week/month change for configured stocks via yfinance."""
     try:
         import yfinance as yf
     except ImportError:
@@ -107,21 +156,32 @@ def get_stock_prices():
     for ticker in STOCK_TICKERS:
         try:
             t = yf.Ticker(ticker)
-            hist = t.history(period="2d")
-            if len(hist) < 2:
-                # Market may be closed / new listing with limited history
-                if len(hist) == 1:
-                    price = hist["Close"].iloc[-1]
-                    results[ticker] = {"price": round(price, 2), "change_pct": None}
-                else:
-                    results[ticker] = {"error": "no data"}
+            hist = t.history(period="35d")
+            if hist.empty:
+                results[ticker] = {"error": "no data"}
                 continue
-            prev_close = hist["Close"].iloc[-2]
+
             last_close = hist["Close"].iloc[-1]
-            change_pct = ((last_close - prev_close) / prev_close) * 100
+            last_date = (
+                hist.index[-1].tz_localize(None)
+                if hist.index.tz is not None else hist.index[-1]
+            )
+
+            change_pct = None
+            if len(hist) >= 2:
+                prev_close = hist["Close"].iloc[-2]
+                change_pct = ((last_close - prev_close) / prev_close) * 100
+
+            week_ago_price = _closest_close(hist, last_date - timedelta(days=7))
+            month_ago_price = _closest_close(hist, last_date - timedelta(days=30))
+
             results[ticker] = {
                 "price": round(last_close, 2),
-                "change_pct": round(change_pct, 2),
+                "change_pct": round(change_pct, 2) if change_pct is not None else None,
+                "week_ago_price": round(week_ago_price, 2),
+                "week_change_pct": round((last_close - week_ago_price) / week_ago_price * 100, 2),
+                "month_ago_price": round(month_ago_price, 2),
+                "month_change_pct": round((last_close - month_ago_price) / month_ago_price * 100, 2),
             }
         except Exception as e:
             results[ticker] = {"error": str(e)}
@@ -243,6 +303,23 @@ def build_digest_html(crypto_data, stock_data):
             f"</p>"
         )
 
+        def history_item(label, ago_price, change_pct_val):
+            if ago_price is None or change_pct_val is None:
+                return f"{label}: n/a"
+            color = "#1a7f37" if change_pct_val >= 0 else "#cf222e"
+            return (
+                f"{label}: ${ago_price:,} "
+                f"(<span style='color:{color}'>{format_change(change_pct_val)}</span>)"
+            )
+
+        history_line = (
+            f"<p style='font-size:12px;color:#666;margin:2px 0 8px 0'>"
+            f"{history_item('7d ago', data.get('week_ago_price'), data.get('week_change_pct'))}"
+            f"&nbsp;&nbsp;|&nbsp;&nbsp;"
+            f"{history_item('30d ago', data.get('month_ago_price'), data.get('month_change_pct'))}"
+            f"</p>"
+        )
+
         headlines = get_headlines(ASSET_NEWS_QUERY.get(ticker, ticker))
 
         why_html = ""
@@ -269,6 +346,7 @@ def build_digest_html(crypto_data, stock_data):
         <div style='margin-bottom:20px;padding:14px;border:1px solid {'#f0c96b' if is_mover else '#eee'};border-radius:8px'>
           <h3 style='margin:0 0 4px 0'>{ticker}</h3>
           {price_line}
+          {history_line}
           {why_html}
           {news_html}
         </div>
