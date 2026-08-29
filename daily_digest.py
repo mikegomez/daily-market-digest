@@ -229,12 +229,17 @@ def build_digest_html(crypto_data, stock_data):
         change_pct = data.get("change_pct")
         is_mover = change_pct is not None and abs(change_pct) >= MOVE_THRESHOLD_PCT
 
+        mover_badge = (
+            "&nbsp;<span style='background:#fff3cd;color:#7a5b00;padding:2px 6px;"
+            "border-radius:4px;font-size:11px'>MOVER</span>"
+            if is_mover else ""
+        )
         price_line = (
             f"<p style='font-size:18px;margin:4px 0'>"
             f"${data['price']:,} &nbsp; "
             f"<span style='color:{'#1a7f37' if (change_pct or 0) >= 0 else '#cf222e'}'>"
             f"{format_change(change_pct)}</span>"
-            f"{' &nbsp;<span style=\'background:#fff3cd;color:#7a5b00;padding:2px 6px;border-radius:4px;font-size:11px\'>MOVER</span>' if is_mover else ''}"
+            f"{mover_badge}"
             f"</p>"
         )
 
