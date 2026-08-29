@@ -1,0 +1,45 @@
+name: Daily Market Digest
+
+on:
+  schedule:
+    # Two triggers to keep this at 7am US Central time year-round, since
+    # cron runs on fixed UTC and Central alternates CDT (UTC-5) / CST (UTC-6)
+    # with daylight saving. The guard step below only lets the *correct*
+    # one through on any given day, so you still get exactly one email.
+    - cron: "0 12 * * *"  # 7am CDT (roughly mid-Mar to early-Nov)
+    - cron: "0 13 * * *"  # 7am CST (roughly early-Nov to mid-Mar)
+  workflow_dispatch: {}   # lets you trigger it manually from the Actions tab
+
+jobs:
+  send-digest:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Only proceed if it's actually 7am Central right now
+        id: check
+        run: |
+          hour=$(TZ="America/Chicago" date +%H)
+          echo "Current Central hour: $hour"
+          if [ "${{ github.event_name }}" = "schedule" ] && [ "$hour" != "07" ]; then
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/checkout@v4
+        if: steps.check.outputs.run == 'true'
+
+      - uses: actions/setup-python@v5
+        if: steps.check.outputs.run == 'true'
+        with:
+          python-version: "3.11"
+
+      - run: pip install requests yfinance feedparser resend anthropic
+        if: steps.check.outputs.run == 'true'
+
+      - run: python3 daily_digest.py
+        if: steps.check.outputs.run == 'true'
+        env:
+          RESEND_API_KEY: ${{ secrets.RESEND_API_KEY }}
+          DIGEST_FROM_EMAIL: ${{ secrets.DIGEST_FROM_EMAIL }}
+          DIGEST_TO_EMAIL: ${{ secrets.DIGEST_TO_EMAIL }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
